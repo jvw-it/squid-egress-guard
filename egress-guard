@@ -1,0 +1,329 @@
+#!/usr/bin/python3
+"""Block list, alerts and reports for the Squid egress guard.
+
+    egress-guard check SITE            is the site blocked, and by what?
+    egress-guard block SITE [DEVICE]   block a site and its subdomains, default for all devices
+    egress-guard unblock SITE [DEVICE] take back your own block
+    egress-guard allow SITE            exception for a site on the list of malicious sites
+    egress-guard disallow SITE         take back the exception
+    egress-guard rules                 your own blocks and exceptions
+    egress-guard report [YYYY-MM-DD]   sites per device, default today
+    egress-guard blocked [YYYY-MM-DD]  requests to malicious sites, default today
+    egress-guard explain [YYYY-MM-DD]  let n8n explain them, default yesterday; the report stays on this server
+    egress-guard alert [--test]        push message for new requests to malicious sites
+    egress-guard update-list           load the current list of malicious sites
+"""
+
+import collections
+import datetime
+import glob
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+ETC = "/etc/egress-guard"
+STATE = "/var/lib/egress-guard"
+OWN_CONF = "/etc/squid/conf.d/05-egress-guard-own.conf"  # read first, so an own block wins over everything
+LOG = "/var/log/egress-guard/access.log"
+LIST_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif-onlydomains.txt"
+MIN_SITES = 400_000  # the list has about 870,000; far fewer means a broken download
+WEBHOOK = "http://127.0.0.1:5678/webhook/blocked-sites"
+MAX_FINDINGS = 50
+
+Request = collections.namedtuple("Request", "day hour ip refused size site")
+
+
+def read(name):
+    with open(f"{ETC}/{name}", encoding="utf-8") as f:
+        return f.read()
+
+
+def write(path, text, mode):
+    """Replaces the file in one step, so nobody ever reads half of it."""
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(path + ".new", mode)
+    os.replace(path + ".new", path)
+
+
+def fetch(url, data=None, headers=None, direct=False, timeout=120):
+    proxies = {} if direct else {"https": f"http://{json.loads(read('settings.json'))['server']}:3128"}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+    return opener.open(urllib.request.Request(url, data, headers or {}), timeout=timeout).read().decode()
+
+
+# --- Log ---
+
+
+def parse(line):
+    """One log line as a Request, or None if it is not complete."""
+    f = line.split()
+    if len(f) < 7 or not f[4].isdigit():
+        return None
+    return Request(f[0], f[1][:2], f[2], "DENIED" in f[3], int(f[4]), f[6].rsplit(":", 1)[0].lower())
+
+
+def requests(days, paths=None):
+    for path in paths or sorted(glob.glob(LOG + "*")):
+        with (gzip.open if path.endswith(".gz") else open)(path, "rt", errors="replace") as f:
+            for line in f:
+                if line[:10] in days and (request := parse(line)):
+                    yield request
+
+
+def load_names(name):
+    if not os.path.exists(f"{ETC}/{name}"):
+        return set()
+    return {line.strip().lower() for line in read(name).splitlines() if line.strip()}
+
+
+def listed(site, names):
+    """The entry of the list that covers the site, or None."""
+    parts = site.split(".")
+    return next((n for i in range(len(parts)) if (n := "." + ".".join(parts[i:])) in names), None)
+
+
+def device(ip):
+    return json.loads(read("settings.json"))["devices"].get(ip, "container" if ip.startswith("172.") else ip)
+
+
+def findings(found, names, exceptions):
+    """Refused requests to listed sites, one entry per day, address and entry of the list.
+
+    The site is the entry of the list, not the requested name: made-up subdomains can neither fill the
+    memory nor carry text into a message or a prompt.
+    """
+    result = {}
+    for r in found:
+        if r.refused and (entry := listed(r.site, names)) and not listed(r.site, exceptions):
+            item = result.setdefault((r.day, r.ip, entry[1:]), {"requests": 0, "hours": set()})
+            item["requests"] += 1
+            item["hours"].add(r.hour)
+    return result
+
+
+def blocked(days, paths=None):
+    return findings(requests(days, paths), load_names("blocklist.txt"), load_names("exceptions.txt"))
+
+
+def payload(day, found):
+    """What n8n gets: device names instead of addresses, the most frequent sites first."""
+    items = [
+        {"device": device(ip), "site": site, "requests": f["requests"], "hours": len(f["hours"])}
+        for (_, ip, site), f in found.items()
+    ]
+    items.sort(key=lambda i: (-i["hours"], -i["requests"], i["site"]))
+    return {"date": day, "total": len(items), "findings": items[:MAX_FINDINGS]}
+
+
+# --- Commands ---
+
+
+def report(day):
+    sites = collections.defaultdict(collections.Counter)
+    size = collections.Counter()
+    for r in requests({day}):
+        sites[r.ip][(r.site, r.refused)] += 1
+        size[(r.ip, r.site)] += r.size
+    print(f"Sites on {day} (requests, MB received, site)")
+    for ip in sorted(sites):
+        print(f"\n{device(ip)} ({ip})")
+        for (site, refused), n in sites[ip].most_common(25):
+            print(f"{n:7} {'refused' if refused else format(size[(ip, site)] / 1048576, '.1f'):>8}  {site}")
+
+
+def show_blocked(day):
+    data = payload(day, blocked({day}))
+    print(f"Requests to malicious sites on {day}: {data['total']} sites")
+    for f in data["findings"]:
+        print(f"{f['requests']:7}  {f['device']:<12} {f['site']}")
+
+
+def push(text):
+    """The message names no sites, because it passes through a public service."""
+    fetch("https://ntfy.sh/" + read("ntfy-topic").strip(), text.encode(), {"Title": "Egress guard"}, timeout=30)
+
+
+def alert():
+    today = datetime.date.today()
+    days = {str(today), str(today - datetime.timedelta(days=1))}
+    paths = [p for p in (LOG + ".1", LOG) if os.path.exists(p)]
+    refused = {" ".join(key) for key in blocked(days, paths)}
+    state = f"{STATE}/alerted.json"
+    seen = set(json.load(open(state))) if os.path.exists(state) else set()
+    new = refused - seen
+    if new:
+        count = collections.Counter(device(entry.split(" ")[1]) for entry in new)
+        lines = [f"{name}: {n} dangerous site{'s' if n > 1 else ''} blocked" for name, n in sorted(count.items())]
+        push("\n".join(lines + ["Details: sudo egress-guard blocked"]))
+        print("; ".join(lines))
+        write(state, json.dumps(sorted(refused)), 0o600)  # after sending: a failed message is sent again
+
+
+def explain(day):
+    data = payload(day, blocked({day}))
+    if not data["total"]:
+        print(f"{day}: no malicious sites requested")
+        return
+    headers = {"Content-Type": "application/json", "X-Guard-Token": read("n8n-token").strip()}
+    answer = json.loads(fetch(WEBHOOK, json.dumps(data).encode(), headers, direct=True, timeout=600))
+    os.makedirs(f"{STATE}/reports", mode=0o700, exist_ok=True)
+    path = f"{STATE}/reports/{day}.txt"
+    write(path, answer["report"], 0o600)
+    print(f"{day}: {data['total']} sites, {answer['check']} to check. Report: {path}")
+    if os.path.exists(f"{ETC}/ntfy-topic"):
+        push(f"Report for {day}: {data['total']} blocked sites, {answer['check']} to check")
+
+
+# --- Own rules ---
+
+
+def site_name(text):
+    """Accepts example.com, *.example.com and https://example.com/page."""
+    site = re.sub(r"^[a-z]+://", "", text.strip().lower()).split("/")[0].split(":")[0].lstrip("*").strip(".")
+    if not re.fullmatch(r"([a-z0-9_]([a-z0-9_-]*[a-z0-9_])?\.)+[a-z][a-z0-9-]*[a-z0-9]", site) or len(site) > 253:
+        sys.exit(f"Not a site name: {text}")
+    return site
+
+
+def own_blocks():
+    """Pairs of device name and site."""
+    return {tuple(line.split()) for line in load_names("blocked.txt")}
+
+
+def device_source(name):
+    if name == "container":
+        return "172.16.0.0/12"
+    addresses = {n.lower(): ip for ip, n in json.loads(read("settings.json"))["devices"].items()}
+    if name not in addresses:
+        sys.exit(f"Unknown device: {name}. Known: all, container, {', '.join(sorted(addresses))}")
+    return addresses[name]
+
+
+def own_conf(blocks):
+    lines = ["# Written by egress-guard. Change it with: egress-guard block / unblock"]
+    for i, (name, site) in enumerate(sorted(blocks), 1):
+        lines.append(f"acl guard_own_site_{i} dstdomain .{site}")
+        if name == "all":
+            lines.append(f"http_access deny guard_own_site_{i}")
+        else:
+            lines += [f"acl guard_own_device_{i} src {device_source(name)}",
+                      f"http_access deny guard_own_device_{i} guard_own_site_{i}"]
+    return "\n".join(lines) + "\n"
+
+
+def activate(files):
+    """Writes the files and reloads Squid. If Squid rejects them, everything stays as it was."""
+    old = {path: open(path, encoding="utf-8").read() if os.path.exists(path) else None for path in files}
+    for path, text in files.items():
+        write(path, text, 0o644)
+    if subprocess.run(["squid", "-k", "parse"], capture_output=True).returncode:
+        for path, text in old.items():
+            os.remove(path) if text is None else write(path, text, 0o644)
+        sys.exit("Squid rejects the rule. Nothing changed.")
+    subprocess.run(["systemctl", "reload", "squid"], check=True)
+
+
+def save_blocks(blocks):
+    activate({f"{ETC}/blocked.txt": "".join(f"{n} {s}\n" for n, s in sorted(blocks)), OWN_CONF: own_conf(blocks)})
+
+
+def save_exceptions(names):
+    activate({f"{ETC}/exceptions.txt": "".join(f"{n}\n" for n in sorted(names))})
+
+
+def verdict(site):
+    """Lines that say what blocks the site, own blocks first. Empty: nothing does."""
+    lines = [f"blocked by you for {name}: {own}" for name, own in sorted(own_blocks()) if listed(site, {"." + own})]
+    if entry := listed(site, load_names("blocklist.txt")):
+        exception = listed(site, load_names("exceptions.txt"))
+        lines.append(f"on the list of malicious sites: {entry[1:]}" + (f", but allowed by your exception {exception[1:]}" if exception else ""))
+    return lines
+
+
+def rule(command, args):
+    site = site_name(args[0])
+    name = args[1].lower() if len(args) > 1 else "all"
+    blocks, exceptions = own_blocks(), load_names("exceptions.txt")
+    if command == "check":
+        print("\n".join(verdict(site)) or "not blocked")
+    elif command == "block":
+        if name != "all":
+            device_source(name)
+        if (name, site) in blocks:
+            sys.exit(f"Already blocked: {site} ({name})")
+        save_blocks(blocks | {(name, site)})
+        print(f"Blocked: {site} and its subdomains ({name})")
+    elif command == "unblock":
+        if (name, site) not in blocks:
+            sys.exit(f"You have no such block: {site} ({name}). See: egress-guard check {site}")
+        save_blocks(blocks - {(name, site)})
+        print("\n".join([f"Your block is gone: {site} ({name})", *("Still " + line for line in verdict(site))]))
+    elif command == "allow":
+        entry = listed(site, load_names("blocklist.txt"))
+        if not entry:
+            sys.exit(f"{site} is not on the list of malicious sites. See: egress-guard check {site}")
+        if listed(site, exceptions):
+            sys.exit(f"Already allowed: {site}")
+        if "--sure" not in args:
+            sys.exit(f"{site} is on the list of malicious sites (entry {entry[1:]}). Check it first, for example on virustotal.com.\n"
+                     f"If you are sure it is a mistake: egress-guard allow {site} --sure")
+        save_exceptions({e for e in exceptions if not listed(e[1:], {"." + site})} | {"." + site})
+        print("\n".join([f"Allowed for all devices: {site} and its subdomains", *("Still " + v for v in verdict(site) if v.startswith("blocked"))]))
+    elif command == "disallow":
+        if "." + site not in exceptions:
+            sys.exit(f"You have no exception for {site}. See: egress-guard rules")
+        save_exceptions(exceptions - {"." + site})
+        print(f"Exception removed: {site}")
+
+
+def rules():
+    print("Blocked by you:", *(f"  {site}  ({name})" for name, site in sorted(own_blocks())), sep="\n")
+    print("Exceptions from the list of malicious sites:", *(f"  {e[1:]}" for e in sorted(load_names("exceptions.txt"))), sep="\n")
+
+
+def update_list(reload):
+    names = [n for n in fetch(LIST_URL).splitlines() if n and not n.startswith("#")]
+    bad = [n for n in names if not re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+", n)]
+    if len(names) < MIN_SITES or bad:
+        sys.exit(f"List rejected: {len(names)} sites, {len(bad)} invalid lines. The old list stays.")
+    path = f"{ETC}/blocklist.txt"
+    old = read("blocklist.txt") if os.path.exists(path) else None
+    new = "".join(f".{n}\n" for n in names)
+    if new == old:
+        return
+    write(path, new, 0o644)
+    if reload:
+        if subprocess.run(["squid", "-k", "parse"], capture_output=True).returncode:
+            if old is not None:
+                write(path, old, 0o644)
+            sys.exit("Squid rejects the new list. The old list stays.")
+        subprocess.run(["systemctl", "reload", "squid"], check=True)
+    print(f"{len(names)} sites loaded")
+
+
+def main(args):
+    command = args[0] if args else ""
+    today = datetime.date.today()
+    if command in ("report", "blocked", "explain"):
+        default = today - datetime.timedelta(days=1) if command == "explain" else today
+        day = str(datetime.date.fromisoformat(args[1]) if len(args) > 1 else default)
+        {"report": report, "blocked": show_blocked, "explain": explain}[command](day)
+    elif command in ("check", "block", "unblock", "allow", "disallow") and len(args) > 1:
+        rule(command, args[1:])
+    elif command == "rules":
+        rules()
+    elif command == "alert":
+        push("Test message: alerts work.") if "--test" in args else alert()
+    elif command == "update-list":
+        update_list(reload="--no-reload" not in args)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

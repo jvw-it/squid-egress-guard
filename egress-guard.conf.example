@@ -1,0 +1,16 @@
+# Copy to egress-guard.conf and fill in your own values. Git ignores that file.
+# The addresses here are examples from RFC 5737 and exist in no network.
+
+# This server and the network it is in
+SERVER_IP=192.0.2.10
+HOME_NET=192.0.2.0/24
+
+# Other devices that may use the proxy: NAME=ADDRESS, separated by spaces. Everyone else is refused.
+DEVICES="laptop=192.0.2.21 phone=192.0.2.22"
+
+# The step "lock" undoes itself after this time, unless you confirm it with "lock-keep"
+LOCK_MINUTES=10
+
+# Only for the step "n8n": an Ollama server at home. The names of blocked sites are sent there.
+OLLAMA_URL=http://192.0.2.30:11434
+OLLAMA_MODEL=llama3.1:8b
