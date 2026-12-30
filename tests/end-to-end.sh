@@ -50,6 +50,23 @@ http.server.HTTPServer(("0.0.0.0", 11434), H).serve_forever()
 P
 ip netns exec model python3 /tmp/model.py >/dev/null 2>&1 &
 model=$!
+# The router of this network: a DNS server that passes questions on. It runs as the user proxy, the only one the
+# lock lets out.
+cat >/tmp/dns.py <<'P'
+import socket, sys, threading
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("192.168.77.1", 53))
+def ask(data, client):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as up:
+        up.settimeout(5); up.sendto(data, (sys.argv[1], 53)); s.sendto(up.recv(4096), client)
+while True: threading.Thread(target=ask, args=s.recvfrom(4096)).start()
+P
+upstream=$(cat /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null | awk '$1 == "nameserver" && $2 !~ /:/ && $2 !~ /^127/ { print $2; exit }')
+setpriv --reuid=proxy --regid=proxy --clear-groups --ambient-caps=+net_bind_service --inh-caps=+net_bind_service \
+	python3 /tmp/dns.py "$upstream" >/dev/null 2>&1 &
+systemctl disable --now systemd-resolved 2>/dev/null
+rm -f /etc/resolv.conf; echo 'nameserver 192.168.77.1' >/etc/resolv.conf
+ok "lab: names are resolved by the router" getent hosts example.com
+
 cat >egress-guard.conf <<C
 SERVER_IP=192.168.77.1
 HOME_NET=192.168.77.0/24
@@ -98,6 +115,10 @@ ok "before the lock: ping works" ping -c1 -W3 1.1.1.1
 ok "before the lock: the time port works" ntp
 ok "before the lock: containers get out directly" box https://example.com
 
+echo 'nameserver 203.0.113.1' >/etc/resolv.conf
+no "lock: refuses to start without a DNS server at home" ./install.sh lock
+no "lock: and has locked nothing" nft list table inet egress_guard
+echo 'nameserver 192.168.77.1' >/etc/resolv.conf
 (exec 3<>/dev/tcp/example.com/80; sleep 25; printf 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n' >&3; timeout 8 head -1 <&3 >/tmp/old-connection) 2>/dev/null &
 old=$!
 sleep 2
@@ -109,7 +130,8 @@ ok "lock: containers get out through Squid" box -x $p https://example.com
 no "lock: no ping to the internet" ping -c1 -W3 1.1.1.1
 no "lock: no data out through the time port" ntp
 no "lock: no detour through localhost" get -x http://127.0.0.1:3128 https://example.com
-ok "lock: apt still works" apt-get update
+ok "lock: apt still works" apt-get -o APT::Update::Error-Mode=any update
+ok "lock: a site that was never opened before works, so DNS does" get -x $p https://www.iana.org
 wait $old
 no "lock: a connection from before the lock is cut" grep HTTP /tmp/old-connection
 sleep 62

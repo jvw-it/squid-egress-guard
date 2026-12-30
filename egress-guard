@@ -225,7 +225,8 @@ def activate(files):
         for path, text in old.items():
             os.remove(path) if text is None else write(path, text, 0o644)
         sys.exit("Squid rejects the rule. Nothing changed.")
-    subprocess.run(["systemctl", "reload", "squid"], check=True)
+    if subprocess.run(["systemctl", "reload", "squid"], capture_output=True).returncode:
+        sys.exit("Saved, but Squid is not running. The rule applies once it runs again: systemctl status squid")
 
 
 def save_blocks(blocks):

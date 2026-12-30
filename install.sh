@@ -65,10 +65,12 @@ server_on() {
 	run install -m 755 "$here/egress-guard" /usr/local/sbin/egress-guard
 
 	run install -d -m 750 -o proxy -g proxy "$logdir"
+	# Debian 13 ships this profile switched off. The rule is for those who use it.
 	if [ -e /etc/apparmor.d/usr.sbin.squid ]; then
 		write /etc/apparmor.d/local/usr.sbin.squid 644 <<-EOF
 			$logdir/ r,
 			$logdir/* rw,
+			/etc/egress-guard/*.txt r,
 		EOF
 		[ ! -d /sys/kernel/security/apparmor ] || run apparmor_parser -r /etc/apparmor.d/usr.sbin.squid
 	fi
@@ -253,9 +255,27 @@ n8n_on() {
 	timer egress-guard-explain "Explain the blocked sites of yesterday" "*-*-* 07:00" explain /var/lib/egress-guard
 }
 
+# The lock only lets DNS through to the home network. With no DNS server there, every name would fail.
+check_dns() {
+	python3 - "$HOME_NET" <<-'EOF'
+		import ipaddress, os, re, sys
+		def servers(path):
+		    text = open(path).read() if os.path.exists(path) else ""
+		    return [ipaddress.ip_address(a) for a in re.findall(r"^nameserver\s+([0-9a-fA-F.:]+)", text, re.M)]
+		found = servers("/etc/resolv.conf")
+		if any(str(a) in ("127.0.0.53", "127.0.0.54") for a in found):  # systemd-resolved asks these
+		    found = servers("/run/systemd/resolve/resolv.conf")
+		local = [ipaddress.ip_network(n) for n in (sys.argv[1], "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7")]
+		if not any(a in n for a in found for n in local):
+		    sys.exit(f"No DNS server in {sys.argv[1]}, found: {', '.join(map(str, found)) or 'none'}. "
+		             "Set your router as DNS server first. Nothing was locked.")
+	EOF
+}
+
 lock_on() {
 	# Without these, the lock would cut off apt and Docker
 	[ "$dry" -eq 1 ] || [ -e /etc/apt/apt.conf.d/80egress-guard ] || fail "Run the step clients first."
+	[ "$dry" -eq 1 ] || check_dns
 
 	# Time sync, but only for the program that sets the clock: any other could use port 123 to send data out
 	local timesync="" user

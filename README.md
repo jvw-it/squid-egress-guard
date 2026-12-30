@@ -32,7 +32,7 @@ flowchart LR
 
 ## Install
 
-You need Debian 13, root rights and a fixed address for the server. For the steps `clients` and `n8n`, install
+You need Debian 13, root rights, a fixed address for the server and a DNS server in your network, usually the router. For the steps `clients` and `n8n`, install
 Docker first: `apt-get install docker.io docker-compose`. The explanations need [Ollama](https://ollama.com) on a
 computer in your network; without it, the report comes without them.
 
@@ -85,8 +85,9 @@ matching entry of the block list.
 - It sees names, not content. Malware on a site that is not on the list gets through.
 - Laptops and phones are only covered while they use the proxy. The lock works on the server and its containers.
 - Programs that cannot use a proxy lose their internet access on the server. Time sync still works directly,
-  ping to the internet does not, and DNS works only with a resolver in the home network.
+  ping to the internet does not, and DNS works only with a server in the home network. `lock` checks that first.
 - Whoever has root rights on the server can switch everything off.
+- Squid itself is not confined by AppArmor: Debian 13 ships that profile switched off.
 - If Squid stops, the server has no internet. `sudo ./install.sh lock-off` opens the direct way again.
 - The log shows which device contacted which site. It is kept for 30 days. Tell the people who use your network.
 
@@ -97,9 +98,12 @@ python3 -m unittest discover tests                # the program and the workflow
 sudo THROWAWAY=yes tests/end-to-end.sh            # every step for real; only on a throwaway machine
 ```
 
-The second one builds a small home network with a laptop, a stranger and a model server. It checks, for example,
-that a container cannot get out directly, that the lock undoes itself and that the push message names no site. I ran
-it on a fresh Debian 13 in WSL. WSL has no AppArmor, so the AppArmor rule is not covered there.
+The second one builds a small home network with a laptop, a stranger, a router and a model server. It checks, for
+example, that a container cannot get out directly, that the lock undoes itself and that the push message names no
+site. The last run was in a fresh virtual machine with Debian 13.
+
+Checked by hand there as well: after a restart, the lock, Squid, n8n and the time sync came back on their own, and a real
+model (Qwen3 8B in Ollama) wrote the explanation.
 
 ## How it was built
 
